@@ -214,7 +214,7 @@ def require_admin(fn):
 
 
 def _db_failed(exc: Exception):
-    logging.error("Database error: %s", exc)
+    logging.error("Database error: %s", exc, exc_info=True)
     return jsonify({"error": "Database error", "status": "error"}), 502
 
 
@@ -269,7 +269,7 @@ def chat():
         })
 
     except Exception as e:
-        logging.error("Chat error: %s", e)
+        logging.exception("Chat error")
         return jsonify({"error": "Internal server error", "status": "error"}), 500
 
 
@@ -281,7 +281,7 @@ def clear_history():
         db_clear(hash_ip(get_client_ip()), session_id)
         return jsonify({"message": f"Conversation cleared for session {session_id}", "status": "success"})
     except Exception as e:
-        logging.error("Clear error: %s", e)
+        logging.exception("Clear error")
         return jsonify({"error": "Internal server error", "status": "error"}), 500
 
 
