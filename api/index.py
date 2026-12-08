@@ -29,7 +29,7 @@ def _require_env(name: str) -> str:
 
 
 GEN_API_KEY = _require_env("GEN_API")
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 # Supabase (secret key, server side only)
 SUPABASE_URL = _require_env("SUPABASE_URL").rstrip("/")
