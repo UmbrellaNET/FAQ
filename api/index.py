@@ -1,13 +1,15 @@
 import hashlib
-import hmac 
-import logging  
-import os 
+import hmac
+import logging
+import os
+import re
+import uuid
 from datetime import datetime, time, timedelta, timezone
 from functools import wraps
 
 import google.generativeai as genai
 import requests as http_requests
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
@@ -40,9 +42,6 @@ IP_HASH_SALT = _require_env("IP_HASH_SALT")
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "umbrellalabs-faq")
 ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
 
-# Sites allowed to call this API from a browser (the website and the dashboard)
-ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
-
 # How much recent history is sent to Gemini (the old Redis setup used a 24 hour expiry)
 CONTEXT_HOURS = int(os.environ.get("CONTEXT_HOURS", "24"))
 CONTEXT_MAX_MESSAGES = 40
@@ -50,8 +49,6 @@ MAX_MESSAGE_CHARS = 4000
 
 if not ADMIN_EMAILS:
     logging.warning("ADMIN_EMAILS is empty: every admin route will be refused")
-if not ALLOWED_ORIGINS:
-    logging.warning("ALLOWED_ORIGINS is empty: browsers will be blocked by CORS")
 
 genai.configure(api_key=GEN_API_KEY)
 
@@ -88,7 +85,9 @@ model = genai.GenerativeModel(
 
 app = Flask(__name__)
 
-CORS(app, resources={r"/api/*": {"origins": ALLOWED_ORIGINS}})
+# Any website may call the API. Admin routes still need a valid Firebase token in the
+# Authorization header (no cookies are used), so opening CORS does not expose them.
+CORS(app, resources={r"/api/*": {"origins": "*"}})
 
 # ===============================
 # SUPABASE HELPERS  (PostgREST over HTTPS)
@@ -209,6 +208,7 @@ def require_admin(fn):
         email = (claims.get("email") or "").lower()
         if not claims.get("email_verified") or email not in ADMIN_EMAILS:
             return jsonify({"error": "Forbidden"}), 403
+        g.admin_email = email
         return fn(*args, **kwargs)
     return wrapper
 
@@ -292,12 +292,15 @@ def missed_request():
         return "", 200
 
     data = request.get_json(silent=True) or {}
+    reason = _clean(data.get("reason"), 20)
     row = {
         "session_id": _clean(data.get("session_id"), 100) or None,
+        "ip_hash":    hash_ip(get_client_ip()),   # lets the dashboard show this visitor's chat history
         "name":       _clean(data.get("name"), 200) or None,
         "email":      _clean(data.get("email"), 200) or None,
         "phone":      _clean(data.get("phone"), 50) or None,
         "message":    _clean(data.get("message"), 2000) or None,
+        "reason":     reason if reason in ("no_agents", "timeout") else None,
     }
     if not row["email"] and not row["phone"]:
         return jsonify({"error": "An email or phone number is required"}), 400
@@ -435,6 +438,313 @@ def admin_missed_seen_all():
         _sb("PATCH", "missed_requests", prefer="return=minimal",
             params={"seen_at": "is.null"},
             body={"seen_at": datetime.now(timezone.utc).isoformat()})
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"status": "success"})
+
+
+# ===============================
+# LIVE CHAT  (visitors and dashboard agents)
+# ===============================
+# Visitors and agents never talk to each other directly. Both sides call this API,
+# which stores everything in Supabase, and each side polls for new messages.
+
+LIVE_REQUEST_TIMEOUT_SECONDS = 90   # a request nobody accepts in this time counts as missed
+AGENT_ONLINE_SECONDS = 30           # an agent is online if their heartbeat is newer than this
+LIVE_MAX_AGE_HOURS = 12             # live chats older than this are hidden from the agent panel
+MAX_LIVE_MESSAGE_CHARS = 2000
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_ts(value: str) -> datetime:
+    """Parse a Supabase timestamp on any Python 3.x (fraction digits vary)."""
+    value = value.replace("Z", "+00:00")
+    m = re.match(r"^(.*?)(\.\d+)?([+-]\d\d:\d\d)$", value)
+    if m:
+        base, frac, tz = m.groups()
+        value = f"{base}{(frac or '.0')[:7].ljust(7, '0')}{tz}"
+    return datetime.fromisoformat(value)
+
+
+def _uuid_arg(value):
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _agents_online() -> int:
+    since = _iso(_now() - timedelta(seconds=AGENT_ONLINE_SECONDS))
+    rows = _sb("GET", "agent_presence", params={"last_seen": f"gte.{since}", "select": "agent_email"}).json()
+    return len(rows)
+
+
+def _get_live_chat(chat_id: str):
+    rows = _sb("GET", "live_chats", params={"id": f"eq.{chat_id}", "select": "*", "limit": "1"}).json()
+    return rows[0] if rows else None
+
+
+def _add_live_message(chat_id: str, sender: str, text: str) -> dict:
+    row = _sb("POST", "live_messages", prefer="return=representation", body={
+        "chat_id": chat_id, "sender": sender, "content": text[:4000],
+    }).json()[0]
+    return {"id": row["id"], "chat_id": row["chat_id"], "sender": row["sender"],
+            "text": row["content"], "created_at": row["created_at"]}
+
+
+# ── Visitor side (called by the chat widget) ──────────────────
+
+@app.route("/api/live/status", methods=["GET"])
+def live_status():
+    try:
+        return jsonify({"agents_online": _agents_online()})
+    except Exception as e:
+        return _db_failed(e)
+
+
+@app.route("/api/live/request", methods=["POST", "OPTIONS"])
+def live_request():
+    """Ask for a human. Returns a chat_id, or status "no_agents" when nobody is online."""
+    if request.method == "OPTIONS":
+        return "", 200
+
+    data = request.get_json(silent=True) or {}
+    session_id = _clean(data.get("session_id"), 100) or "default"
+    ip_hash = hash_ip(get_client_ip())
+
+    try:
+        cutoff = _iso(_now() - timedelta(seconds=LIVE_REQUEST_TIMEOUT_SECONDS))
+        existing = _sb("GET", "live_chats", params={
+            "ip_hash": f"eq.{ip_hash}",
+            "session_id": f"eq.{session_id}",
+            "or": f"(status.eq.live,and(status.eq.pending,created_at.gte.{cutoff}))",
+            "select": "id,status",
+            "order": "created_at.desc",
+            "limit": "1",
+        }).json()
+        if existing:
+            return jsonify({"chat_id": existing[0]["id"], "status": existing[0]["status"]})
+
+        if _agents_online() == 0:
+            return jsonify({"status": "no_agents"})
+
+        row = _sb("POST", "live_chats", prefer="return=representation", body={
+            "ip_hash": ip_hash,
+            "session_id": session_id,
+            "customer_name": _clean(data.get("name"), 100) or "Customer",
+            "last_message": _clean(data.get("last_message"), 500) or None,
+        }).json()[0]
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"chat_id": row["id"], "status": "pending"})
+
+
+@app.route("/api/live/poll", methods=["GET"])
+def live_poll():
+    """Visitor checks the chat: its status plus any new agent or system messages."""
+    chat_id = _uuid_arg(request.args.get("chat_id"))
+    if not chat_id:
+        return jsonify({"error": "chat_id is required"}), 400
+    after = request.args.get("after", 0, type=int)
+
+    try:
+        chat = _get_live_chat(chat_id)
+        if not chat:
+            return jsonify({"error": "Chat not found"}), 404
+
+        status = chat["status"]
+        if status == "pending" and (_now() - _parse_ts(chat["created_at"])).total_seconds() > LIVE_REQUEST_TIMEOUT_SECONDS:
+            _sb("PATCH", "live_chats", prefer="return=minimal",
+                params={"id": f"eq.{chat_id}", "status": "eq.pending"},
+                body={"status": "expired", "ended_at": _iso(_now())})
+            status = "expired"
+
+        messages = []
+        if status in ("live", "ended"):
+            messages = _sb("GET", "live_messages", params={
+                "chat_id": f"eq.{chat_id}",
+                "id": f"gt.{after}",
+                "sender": "in.(agent,system)",
+                "select": "id,sender,text:content,created_at",
+                "order": "id.asc",
+                "limit": "200",
+            }).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"status": status, "agent_name": chat.get("agent_name"), "messages": messages})
+
+
+@app.route("/api/live/message", methods=["POST", "OPTIONS"])
+def live_message():
+    if request.method == "OPTIONS":
+        return "", 200
+
+    data = request.get_json(silent=True) or {}
+    chat_id = _uuid_arg(data.get("chat_id"))
+    text = _clean(data.get("text"), MAX_LIVE_MESSAGE_CHARS)
+    if not chat_id or not text:
+        return jsonify({"error": "chat_id and text are required"}), 400
+
+    try:
+        chat = _get_live_chat(chat_id)
+        if not chat:
+            return jsonify({"error": "Chat not found"}), 404
+        if chat["status"] != "live":
+            return jsonify({"error": "This chat is not live"}), 409
+        msg = _add_live_message(chat_id, "user", text)
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"message": msg})
+
+
+@app.route("/api/live/end", methods=["POST", "OPTIONS"])
+def live_end():
+    if request.method == "OPTIONS":
+        return "", 200
+
+    data = request.get_json(silent=True) or {}
+    chat_id = _uuid_arg(data.get("chat_id"))
+    if not chat_id:
+        return jsonify({"error": "chat_id is required"}), 400
+
+    try:
+        rows = _sb("PATCH", "live_chats", prefer="return=representation",
+                   params={"id": f"eq.{chat_id}", "status": "in.(pending,live)"},
+                   body={"status": "ended", "ended_at": _iso(_now())}).json()
+        if rows and rows[0].get("agent_email"):
+            _add_live_message(chat_id, "system", "The user disconnected")
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"status": "success"})
+
+
+# ── Agent side (dashboard, signed-in admins only) ─────────────
+
+@app.route("/api/admin/live/heartbeat", methods=["POST"])
+@require_admin
+def admin_live_heartbeat():
+    data = request.get_json(silent=True) or {}
+    name = _clean(data.get("agent_name"), 40) or g.admin_email.split("@")[0]
+    try:
+        _sb("POST", "agent_presence", prefer="resolution=merge-duplicates,return=minimal", body={
+            "agent_email": g.admin_email, "agent_name": name, "last_seen": _iso(_now()),
+        })
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"status": "success"})
+
+
+@app.route("/api/admin/live/offline", methods=["POST"])
+@require_admin
+def admin_live_offline():
+    try:
+        _sb("DELETE", "agent_presence", prefer="return=minimal", params={"agent_email": f"eq.{g.admin_email}"})
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"status": "success"})
+
+
+@app.route("/api/admin/live/poll", methods=["GET"])
+@require_admin
+def admin_live_poll():
+    """Open requests, live chats, and every message newer than ?since=<last message id>."""
+    since = request.args.get("since", 0, type=int)
+    now = _now()
+    try:
+        chats = _sb("GET", "live_chats", params={
+            "created_at": f"gte.{_iso(now - timedelta(hours=LIVE_MAX_AGE_HOURS))}",
+            "or": f"(status.eq.live,and(status.eq.pending,created_at.gte.{_iso(now - timedelta(seconds=LIVE_REQUEST_TIMEOUT_SECONDS))}))",
+            "select": "id,session_id,customer_name,last_message,status,agent_name,agent_email,created_at",
+            "order": "created_at.asc",
+            "limit": "100",
+        }).json()
+
+        messages = []
+        if chats:
+            ids = ",".join(c["id"] for c in chats)
+            messages = _sb("GET", "live_messages", params={
+                "chat_id": f"in.({ids})",
+                "id": f"gt.{since}",
+                "select": "id,chat_id,sender,text:content,created_at",
+                "order": "id.asc",
+                "limit": "500",
+            }).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"chats": chats, "messages": messages})
+
+
+@app.route("/api/admin/live/chats/<chat_id>/accept", methods=["POST"])
+@require_admin
+def admin_live_accept(chat_id: str):
+    cid = _uuid_arg(chat_id)
+    if not cid:
+        return jsonify({"error": "Invalid chat id"}), 400
+    data = request.get_json(silent=True) or {}
+    name = _clean(data.get("agent_name"), 40) or g.admin_email.split("@")[0]
+    now = _now()
+
+    try:
+        # One conditional update: only the first agent to accept a pending request wins
+        rows = _sb("PATCH", "live_chats", prefer="return=representation", params={
+            "id": f"eq.{cid}",
+            "status": "eq.pending",
+            "created_at": f"gte.{_iso(now - timedelta(seconds=LIVE_REQUEST_TIMEOUT_SECONDS))}",
+        }, body={
+            "status": "live", "agent_name": name, "agent_email": g.admin_email, "accepted_at": _iso(now),
+        }).json()
+        if not rows:
+            return jsonify({"error": "This request was already taken or has expired"}), 409
+        msg = _add_live_message(cid, "system", f"{name} joined the chat")
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"chat": rows[0], "message": msg})
+
+
+@app.route("/api/admin/live/chats/<chat_id>/messages", methods=["POST"])
+@require_admin
+def admin_live_send(chat_id: str):
+    cid = _uuid_arg(chat_id)
+    data = request.get_json(silent=True) or {}
+    text = _clean(data.get("text"), MAX_LIVE_MESSAGE_CHARS)
+    if not cid or not text:
+        return jsonify({"error": "A valid chat and text are required"}), 400
+
+    try:
+        chat = _get_live_chat(cid)
+        if not chat:
+            return jsonify({"error": "Chat not found"}), 404
+        if chat["status"] != "live":
+            return jsonify({"error": "This chat is not live"}), 409
+        if chat.get("agent_email") != g.admin_email:
+            return jsonify({"error": "This chat belongs to another agent"}), 403
+        msg = _add_live_message(cid, "agent", text)
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"message": msg})
+
+
+@app.route("/api/admin/live/chats/<chat_id>/end", methods=["POST"])
+@require_admin
+def admin_live_end(chat_id: str):
+    cid = _uuid_arg(chat_id)
+    if not cid:
+        return jsonify({"error": "Invalid chat id"}), 400
+
+    try:
+        rows = _sb("PATCH", "live_chats", prefer="return=representation", params={
+            "id": f"eq.{cid}", "status": "eq.live", "agent_email": f"eq.{g.admin_email}",
+        }, body={"status": "ended", "ended_at": _iso(_now())}).json()
+        if not rows:
+            return jsonify({"error": "No live chat of yours with that id"}), 404
+        _add_live_message(cid, "system", f"{rows[0].get('agent_name') or 'The agent'} ended the chat")
     except Exception as e:
         return _db_failed(e)
     return jsonify({"status": "success"})
