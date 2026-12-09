@@ -29,7 +29,8 @@ def _require_env(name: str) -> str:
 
 
 GEN_API_KEY = _require_env("GEN_API")
-MODEL_NAME = "gemini-3.5-flash-lite"
+# Google retires models over time, so the name can be changed in Vercel without editing code
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # Supabase (secret key, server side only)
 SUPABASE_URL = _require_env("SUPABASE_URL").rstrip("/")
@@ -633,9 +634,7 @@ def admin_live_heartbeat():
     data = request.get_json(silent=True) or {}
     name = _clean(data.get("agent_name"), 40) or g.admin_email.split("@")[0]
     try:
-        _sb("POST", "agent_presence", prefer="resolution=merge-duplicates,return=minimal", body={
-            "agent_email": g.admin_email, "agent_name": name, "last_seen": _iso(_now()),
-        })
+        _sb("POST", "rpc/record_agent_heartbeat", body={"p_email": g.admin_email, "p_name": name})
     except Exception as e:
         return _db_failed(e)
     return jsonify({"status": "success"})
@@ -645,7 +644,7 @@ def admin_live_heartbeat():
 @require_admin
 def admin_live_offline():
     try:
-        _sb("DELETE", "agent_presence", prefer="return=minimal", params={"agent_email": f"eq.{g.admin_email}"})
+        _sb("POST", "rpc/record_agent_offline", body={"p_email": g.admin_email})
     except Exception as e:
         return _db_failed(e)
     return jsonify({"status": "success"})
@@ -748,6 +747,114 @@ def admin_live_end(chat_id: str):
     except Exception as e:
         return _db_failed(e)
     return jsonify({"status": "success"})
+
+
+# ── Agent activity and live chat history (admin reports) ──────
+
+def _range_args(default_days: int = 30):
+    """Read ?start= and ?end= (YYYY-MM-DD, UTC). Returns (start, end) datetimes, or None if invalid."""
+    today = _now().date()
+    try:
+        start_day = datetime.strptime(request.args["start"], "%Y-%m-%d").date() if "start" in request.args \
+            else today - timedelta(days=default_days)
+        end_day = datetime.strptime(request.args["end"], "%Y-%m-%d").date() if "end" in request.args else today
+    except ValueError:
+        return None
+    return (datetime.combine(start_day, time.min, tzinfo=timezone.utc),
+            datetime.combine(end_day, time.max, tzinfo=timezone.utc))
+
+
+@app.route("/api/admin/agents/stats", methods=["GET"])
+@require_admin
+def admin_agent_stats():
+    """Per agent: time online, sessions, days active, chats handled. Plus who is online right now."""
+    rng = _range_args()
+    if not rng:
+        return jsonify({"error": "Dates must look like 2026-11-27"}), 400
+    start, end = rng
+    try:
+        agents = _sb("POST", "rpc/agent_stats", body={"p_start": _iso(start), "p_end": _iso(end)}).json()
+        presence = _sb("GET", "agent_presence", params={
+            "last_seen": f"gte.{_iso(_now() - timedelta(seconds=AGENT_ONLINE_SECONDS))}",
+            "select": "agent_email",
+        }).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"agents": agents, "online_now": [p["agent_email"] for p in presence]})
+
+
+@app.route("/api/admin/agents/sessions", methods=["GET"])
+@require_admin
+def admin_agent_sessions():
+    """Each period an agent was online, newest first. Optional ?agent_email=."""
+    rng = _range_args()
+    if not rng:
+        return jsonify({"error": "Dates must look like 2026-11-27"}), 400
+    start, end = rng
+    params = {
+        "started_at": f"lte.{_iso(end)}",
+        "or": f"(ended_at.gte.{_iso(start)},and(ended_at.is.null,last_seen.gte.{_iso(start)}))",
+        "select": "id,agent_email,agent_name,started_at,last_seen,ended_at",
+        "order": "started_at.desc",
+        "limit": "300",
+    }
+    agent_email = _clean(request.args.get("agent_email"), 200).lower()
+    if agent_email:
+        params["agent_email"] = f"eq.{agent_email}"
+    try:
+        rows = _sb("GET", "agent_sessions", params=params).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"sessions": rows})
+
+
+@app.route("/api/admin/live/history", methods=["GET"])
+@require_admin
+def admin_live_history():
+    """Past live chats with the agent who took them. Optional ?agent_email= and ?status=attended|unanswered."""
+    rng = _range_args()
+    if not rng:
+        return jsonify({"error": "Dates must look like 2026-11-27"}), 400
+    start, end = rng
+    params = {
+        "and": f"(created_at.gte.{_iso(start)},created_at.lte.{_iso(end)})",
+        "order": "created_at.desc",
+        "limit": "300",
+    }
+    agent_email = _clean(request.args.get("agent_email"), 200).lower()
+    if agent_email:
+        params["agent_email"] = f"eq.{agent_email}"
+    status = request.args.get("status", "")
+    if status == "attended":
+        params["accepted_at"] = "not.is.null"
+    elif status == "unanswered":
+        params["accepted_at"] = "is.null"
+    try:
+        rows = _sb("GET", "live_chat_summaries", params=params).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"chats": rows})
+
+
+@app.route("/api/admin/live/chats/<chat_id>/transcript", methods=["GET"])
+@require_admin
+def admin_live_transcript(chat_id: str):
+    cid = _uuid_arg(chat_id)
+    if not cid:
+        return jsonify({"error": "Invalid chat id"}), 400
+    try:
+        chats = _sb("GET", "live_chat_summaries", params={"id": f"eq.{cid}", "limit": "1"}).json()
+        if not chats:
+            return jsonify({"error": "Chat not found"}), 404
+        messages = _sb("GET", "live_messages", params={
+            "chat_id": f"eq.{cid}",
+            "select": "id,sender,text:content,created_at",
+            "order": "id.asc",
+            "limit": "2000",
+        }).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({"chat": chats[0], "messages": messages})
 
 
 # ===============================
