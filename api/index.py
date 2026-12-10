@@ -3,6 +3,7 @@ import hmac
 import logging
 import os
 import re
+import time as pytime
 import uuid
 from datetime import datetime, time, timedelta, timezone
 from functools import wraps
@@ -39,7 +40,8 @@ SUPABASE_SERVICE_KEY = _require_env("SUPABASE_SERVICE_KEY")
 # Secret used to hash IP addresses so they cannot be reversed by brute force
 IP_HASH_SALT = _require_env("IP_HASH_SALT")
 
-# Dashboard sign-in: Firebase project and the emails allowed to use admin routes
+# Dashboard sign-in: the Firebase project, and the owners (always administrators).
+# Other administrators and agents are managed on the Manage Agents page.
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "umbrellalabs-faq")
 ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
 
@@ -49,7 +51,7 @@ CONTEXT_MAX_MESSAGES = 40
 MAX_MESSAGE_CHARS = 4000
 
 if not ADMIN_EMAILS:
-    logging.warning("ADMIN_EMAILS is empty: every admin route will be refused")
+    logging.warning("ADMIN_EMAILS is empty: nobody can sign in as an owner until a first administrator exists")
 
 genai.configure(api_key=GEN_API_KEY)
 
@@ -189,29 +191,64 @@ def _clean(value, limit: int) -> str:
 
 _google_request = google_requests.Request()
 
+# Who is allowed in is kept for a short time, so each request does not need a database lookup.
+# A removed or disabled agent loses access within this many seconds.
+ROLE_CACHE_SECONDS = 20
+_role_cache: dict = {}
 
-def require_admin(fn):
-    """Allow only signed-in dashboard users whose verified email is in ADMIN_EMAILS."""
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        header = request.headers.get("Authorization", "")
-        if not header.startswith("Bearer "):
-            return jsonify({"error": "Unauthorized"}), 401
-        try:
-            claims = google_id_token.verify_firebase_token(
-                header[7:], _google_request, audience=FIREBASE_PROJECT_ID
-            )
-        except Exception:
-            return jsonify({"error": "Unauthorized"}), 401
-        if not claims:
-            return jsonify({"error": "Unauthorized"}), 401
 
-        email = (claims.get("email") or "").lower()
-        if not claims.get("email_verified") or email not in ADMIN_EMAILS:
-            return jsonify({"error": "Forbidden"}), 403
-        g.admin_email = email
-        return fn(*args, **kwargs)
-    return wrapper
+def _role_for(email: str):
+    """'admin', 'agent', or None. Owners in ADMIN_EMAILS are always administrators."""
+    if email in ADMIN_EMAILS:
+        return "admin"
+    hit = _role_cache.get(email)
+    if hit and hit[0] > pytime.monotonic():
+        return hit[1]
+    try:
+        rows = _sb("GET", "staff", params={
+            "email": f"eq.{email}", "active": "eq.true", "select": "role", "limit": "1",
+        }).json()
+    except Exception:
+        logging.exception("Role lookup failed")
+        return None                       # fail closed
+    role = rows[0]["role"] if rows else None
+    _role_cache[email] = (pytime.monotonic() + ROLE_CACHE_SECONDS, role)
+    return role
+
+
+def _staff_guard(allowed_roles):
+    """Allow only signed-in people with a verified email whose role is in allowed_roles."""
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            header = request.headers.get("Authorization", "")
+            if not header.startswith("Bearer "):
+                return jsonify({"error": "Unauthorized"}), 401
+            try:
+                claims = google_id_token.verify_firebase_token(
+                    header[7:], _google_request, audience=FIREBASE_PROJECT_ID
+                )
+            except Exception:
+                return jsonify({"error": "Unauthorized"}), 401
+            if not claims:
+                return jsonify({"error": "Unauthorized"}), 401
+
+            email = (claims.get("email") or "").lower()
+            if not claims.get("email_verified") or not email:
+                return jsonify({"error": "Forbidden"}), 403
+            role = _role_for(email)
+            if role not in allowed_roles:
+                return jsonify({"error": "Forbidden"}), 403
+
+            g.admin_email = email
+            g.role = role
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+require_staff = _staff_guard({"admin", "agent"})   # agents and administrators
+require_admin = _staff_guard({"admin"})            # administrators only
 
 
 def _db_failed(exc: Exception):
@@ -334,7 +371,7 @@ def health_check():
 
 
 @app.route("/api/admin/sessions", methods=["GET"])
-@require_admin
+@require_staff
 def admin_sessions():
     try:
         rows = _sb("GET", "session_summaries", params={
@@ -347,7 +384,7 @@ def admin_sessions():
 
 
 @app.route("/api/admin/messages", methods=["GET"])
-@require_admin
+@require_staff
 def admin_messages():
     ip_hash = _clean(request.args.get("ip_hash"), 64)
     session_id = _clean(request.args.get("session_id"), 100)
@@ -367,7 +404,7 @@ def admin_messages():
 
 
 @app.route("/api/admin/analytics", methods=["GET"])
-@require_admin
+@require_staff
 def admin_analytics():
     today = datetime.now(timezone.utc).date()
     try:
@@ -392,7 +429,7 @@ def admin_analytics():
 
 
 @app.route("/api/admin/missed", methods=["GET"])
-@require_admin
+@require_staff
 def admin_missed():
     try:
         rows = _sb("GET", "missed_requests", params={
@@ -405,7 +442,7 @@ def admin_missed():
 
 
 @app.route("/api/admin/missed/count", methods=["GET"])
-@require_admin
+@require_staff
 def admin_missed_count():
     try:
         resp = _sb("GET", "missed_requests", prefer="count=exact", params={
@@ -421,7 +458,7 @@ def admin_missed_count():
 
 
 @app.route("/api/admin/missed/<int:missed_id>/seen", methods=["POST"])
-@require_admin
+@require_staff
 def admin_missed_seen(missed_id: int):
     try:
         _sb("PATCH", "missed_requests", prefer="return=minimal",
@@ -433,7 +470,7 @@ def admin_missed_seen(missed_id: int):
 
 
 @app.route("/api/admin/missed/seen-all", methods=["POST"])
-@require_admin
+@require_staff
 def admin_missed_seen_all():
     try:
         _sb("PATCH", "missed_requests", prefer="return=minimal",
@@ -629,7 +666,7 @@ def live_end():
 # ── Agent side (dashboard, signed-in admins only) ─────────────
 
 @app.route("/api/admin/live/heartbeat", methods=["POST"])
-@require_admin
+@require_staff
 def admin_live_heartbeat():
     data = request.get_json(silent=True) or {}
     name = _clean(data.get("agent_name"), 40) or g.admin_email.split("@")[0]
@@ -641,7 +678,7 @@ def admin_live_heartbeat():
 
 
 @app.route("/api/admin/live/offline", methods=["POST"])
-@require_admin
+@require_staff
 def admin_live_offline():
     try:
         _sb("POST", "rpc/record_agent_offline", body={"p_email": g.admin_email})
@@ -651,7 +688,7 @@ def admin_live_offline():
 
 
 @app.route("/api/admin/live/poll", methods=["GET"])
-@require_admin
+@require_staff
 def admin_live_poll():
     """Open requests, live chats, and every message newer than ?since=<last message id>."""
     since = request.args.get("since", 0, type=int)
@@ -681,7 +718,7 @@ def admin_live_poll():
 
 
 @app.route("/api/admin/live/chats/<chat_id>/accept", methods=["POST"])
-@require_admin
+@require_staff
 def admin_live_accept(chat_id: str):
     cid = _uuid_arg(chat_id)
     if not cid:
@@ -708,7 +745,7 @@ def admin_live_accept(chat_id: str):
 
 
 @app.route("/api/admin/live/chats/<chat_id>/messages", methods=["POST"])
-@require_admin
+@require_staff
 def admin_live_send(chat_id: str):
     cid = _uuid_arg(chat_id)
     data = request.get_json(silent=True) or {}
@@ -731,7 +768,7 @@ def admin_live_send(chat_id: str):
 
 
 @app.route("/api/admin/live/chats/<chat_id>/end", methods=["POST"])
-@require_admin
+@require_staff
 def admin_live_end(chat_id: str):
     cid = _uuid_arg(chat_id)
     if not cid:
@@ -855,6 +892,160 @@ def admin_live_transcript(chat_id: str):
     except Exception as e:
         return _db_failed(e)
     return jsonify({"chat": chats[0], "messages": messages})
+
+
+# ── Who am I, and managing the team (administrators only) ─────
+
+EMAIL_RX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+@app.route("/api/me", methods=["GET"])
+@require_staff
+def me():
+    return jsonify({"email": g.admin_email, "role": g.role})
+
+
+def _other_admin_exists(exclude_email: str) -> bool:
+    """True if someone other than exclude_email would still be an active administrator."""
+    if any(e != exclude_email for e in ADMIN_EMAILS):
+        return True
+    rows = _sb("GET", "staff", params={
+        "role": "eq.admin", "active": "eq.true", "email": f"neq.{exclude_email}", "select": "email", "limit": "1",
+    }).json()
+    return bool(rows)
+
+
+def _release_agent(email: str) -> None:
+    """End the agent's live chats and take them offline (used when they are disabled or removed)."""
+    try:
+        rows = _sb("PATCH", "live_chats", prefer="return=representation",
+                   params={"status": "eq.live", "agent_email": f"eq.{email}"},
+                   body={"status": "ended", "ended_at": _iso(_now())}).json()
+        for r in rows:
+            _add_live_message(r["id"], "system", "The agent has left the chat")
+        _sb("POST", "rpc/record_agent_offline", body={"p_email": email})
+    except Exception:
+        logging.exception("Could not release agent %s", email)
+
+
+@app.route("/api/admin/staff", methods=["GET"])
+@require_admin
+def admin_staff_list():
+    try:
+        rows = _sb("GET", "staff", params={
+            "select": "email,name,role,active,created_at,created_by", "order": "created_at.asc",
+        }).json()
+        presence = _sb("GET", "agent_presence", params={
+            "last_seen": f"gte.{_iso(_now() - timedelta(seconds=AGENT_ONLINE_SECONDS))}", "select": "agent_email",
+        }).json()
+    except Exception as e:
+        return _db_failed(e)
+    return jsonify({
+        "staff": rows,
+        "owners": sorted(ADMIN_EMAILS),
+        "online_now": [p["agent_email"] for p in presence],
+        "me": g.admin_email,
+    })
+
+
+@app.route("/api/admin/staff", methods=["POST"])
+@require_admin
+def admin_staff_add():
+    data = request.get_json(silent=True) or {}
+    email = _clean(data.get("email"), 200).lower()
+    name = _clean(data.get("name"), 100) or None
+    role = _clean(data.get("role"), 10) or "agent"
+
+    if not EMAIL_RX.match(email):
+        return jsonify({"error": "Please enter a valid email address"}), 400
+    if role not in ("agent", "admin"):
+        return jsonify({"error": "Role must be agent or admin"}), 400
+    if email in ADMIN_EMAILS:
+        return jsonify({"error": "That person is already an owner"}), 409
+
+    try:
+        row = _sb("POST", "staff", prefer="return=representation", body={
+            "email": email, "name": name, "role": role, "created_by": g.admin_email,
+        }).json()[0]
+    except http_requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 409:
+            return jsonify({"error": "That email is already on the team"}), 409
+        return _db_failed(e)
+    except Exception as e:
+        return _db_failed(e)
+    _role_cache.pop(email, None)
+    return jsonify({"staff": row})
+
+
+@app.route("/api/admin/staff/<email>", methods=["PATCH"])
+@require_admin
+def admin_staff_update(email: str):
+    email = _clean(email, 200).lower()
+    data = request.get_json(silent=True) or {}
+
+    updates = {}
+    if "name" in data:
+        updates["name"] = _clean(data.get("name"), 100) or None
+    if "role" in data:
+        if data.get("role") not in ("agent", "admin"):
+            return jsonify({"error": "Role must be agent or admin"}), 400
+        updates["role"] = data["role"]
+    if "active" in data:
+        updates["active"] = bool(data["active"])
+    if not updates:
+        return jsonify({"error": "Nothing to change"}), 400
+    if email in ADMIN_EMAILS:
+        return jsonify({"error": "Owners are managed in the server settings"}), 400
+
+    try:
+        rows = _sb("GET", "staff", params={"email": f"eq.{email}", "select": "role,active", "limit": "1"}).json()
+        if not rows:
+            return jsonify({"error": "Team member not found"}), 404
+        current = rows[0]
+
+        losing_admin = current["role"] == "admin" and current["active"] and (
+            updates.get("active") is False or updates.get("role") == "agent")
+        if losing_admin:
+            if email == g.admin_email:
+                return jsonify({"error": "You can't remove your own administrator access"}), 400
+            if not _other_admin_exists(email):
+                return jsonify({"error": "There must be at least one administrator"}), 400
+
+        row = _sb("PATCH", "staff", prefer="return=representation",
+                  params={"email": f"eq.{email}"}, body=updates).json()[0]
+    except Exception as e:
+        return _db_failed(e)
+
+    _role_cache.pop(email, None)
+    if updates.get("active") is False or updates.get("role") == "agent":
+        _role_cache.pop(email, None)
+    if updates.get("active") is False:
+        _release_agent(email)
+    return jsonify({"staff": row})
+
+
+@app.route("/api/admin/staff/<email>", methods=["DELETE"])
+@require_admin
+def admin_staff_remove(email: str):
+    email = _clean(email, 200).lower()
+    if email in ADMIN_EMAILS:
+        return jsonify({"error": "Owners are managed in the server settings"}), 400
+    if email == g.admin_email:
+        return jsonify({"error": "You can't remove yourself"}), 400
+
+    try:
+        rows = _sb("GET", "staff", params={"email": f"eq.{email}", "select": "role,active", "limit": "1"}).json()
+        if not rows:
+            return jsonify({"error": "Team member not found"}), 404
+        if rows[0]["role"] == "admin" and rows[0]["active"] and not _other_admin_exists(email):
+            return jsonify({"error": "There must be at least one administrator"}), 400
+        _sb("DELETE", "staff", prefer="return=minimal", params={"email": f"eq.{email}"})
+    except Exception as e:
+        return _db_failed(e)
+
+    _role_cache.pop(email, None)
+    _release_agent(email)
+    return jsonify({"status": "success"})
 
 
 # ===============================
